@@ -10,8 +10,9 @@ import AppKit
 import SwiftUI
 
 let refreshInterval: TimeInterval = 120
+let claudeRefreshInterval: TimeInterval = 5 * 60
 
-struct Window {
+struct Window: Codable {
     var percent: Double
     var resetsAt: Date?
     var length: TimeInterval
@@ -28,7 +29,7 @@ struct Window {
 
 let recentSpan: TimeInterval = 30 * 60
 
-struct ServiceUsage {
+struct ServiceUsage: Codable {
     var fiveHour: Window?
     var weekly: Window?
     var error: String?
@@ -37,7 +38,14 @@ struct ServiceUsage {
 
 enum FetchError: LocalizedError {
     case message(String)
-    var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
+    case rateLimited(retryAt: Date?)
+
+    var errorDescription: String? {
+        switch self {
+        case .message(let message): return message
+        case .rateLimited: return "Usage requests are rate limited."
+        }
+    }
 }
 
 // MARK: - Fetching
@@ -45,15 +53,31 @@ enum FetchError: LocalizedError {
 func getJSON(_ url: String, headers: [String: String]) async throws -> [String: Any] {
     var req = URLRequest(url: URL(string: url)!, timeoutInterval: 20)
     headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
-    let (data, resp) = try await URLSession.shared.data(for: req)
-    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+    let (data, response) = try await URLSession.shared.data(for: req)
+    let http = response as? HTTPURLResponse
+    let status = http?.statusCode ?? 0
     if status == 401 || status == 403 {
         throw FetchError.message("Sign-in expired. Open the app once to refresh it.")
+    }
+    if status == 429 {
+        throw FetchError.rateLimited(retryAt: retryAfterDate(http?.value(forHTTPHeaderField: "Retry-After")))
     }
     guard status == 200, let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw FetchError.message("HTTP \(status)")
     }
     return obj
+}
+
+func retryAfterDate(_ value: String?) -> Date? {
+    guard let value else { return nil }
+    if let seconds = Int(value), seconds >= 0 {
+        return Date().addingTimeInterval(TimeInterval(seconds))
+    }
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    return formatter.date(from: value)
 }
 
 func parseISO(_ s: String?) -> Date? {
@@ -88,7 +112,11 @@ func fetchClaude() async throws -> ServiceUsage {
         guard let w = obj[key] as? [String: Any], let u = w["utilization"] as? Double else { return nil }
         return Window(percent: u, resetsAt: parseISO(w["resets_at"] as? String), length: key == "five_hour" ? 5 * 3600 : 7 * 86400)
     }
-    return ServiceUsage(fiveHour: window("five_hour"), weekly: window("seven_day"), updated: Date())
+    let usage = ServiceUsage(fiveHour: window("five_hour"), weekly: window("seven_day"), updated: Date())
+    guard usage.fiveHour != nil || usage.weekly != nil else {
+        throw FetchError.message("Claude usage is unavailable.")
+    }
+    return usage
 }
 
 func fetchCodex() async throws -> ServiceUsage {
@@ -122,14 +150,37 @@ final class UsageModel: ObservableObject {
     @Published var codex = ServiceUsage()
     @Published var refreshing = false
     var onChange: (() -> Void)?
+    private var nextClaudeRefresh = Date.distantPast
+    private static let claudeCacheKey = "lastClaudeUsage"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.claudeCacheKey),
+           let cached = try? JSONDecoder().decode(ServiceUsage.self, from: data) {
+            claude = cached
+            claude.error = "Showing saved usage while Claude refreshes."
+        }
+    }
 
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
+        let shouldRefreshClaude = Date() >= nextClaudeRefresh
         Task {
-            async let c = capture { try await fetchClaude() }
+            async let c = shouldRefreshClaude ? capture { try await fetchClaude() } : nil
             async let x = capture { try await fetchCodex() }
-            apply(await c, to: \.claude, name: "claude")
+            if let result = await c {
+                nextClaudeRefresh = Date().addingTimeInterval(claudeRefreshInterval)
+                if case .failure(let error) = result,
+                   case .rateLimited(let retryAt)? = error as? FetchError,
+                   let retryAt {
+                    nextClaudeRefresh = max(nextClaudeRefresh, retryAt)
+                }
+                if case .success(let usage) = result,
+                   let data = try? JSONEncoder().encode(usage) {
+                    UserDefaults.standard.set(data, forKey: Self.claudeCacheKey)
+                }
+                apply(result, to: \.claude, name: "claude")
+            }
             apply(await x, to: \.codex, name: "codex")
             refreshing = false
             onChange?()
@@ -248,6 +299,10 @@ struct ServiceSection: View {
             LimitRow(label: "Weekly", window: usage.weekly)
             if let err = usage.error {
                 Text(err).font(.system(size: 10)).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
+                if let updated = usage.updated {
+                    Text("Last successful update \(updated.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                }
             }
         }
     }

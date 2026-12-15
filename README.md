@@ -13,7 +13,9 @@ Percentages turn orange at 70% and red at 90%. Click the item to open a panel th
 - 5-hour and weekly usage bars with reset countdowns
 - a burn rate (% per hour, or % per day for weekly limits) and whether you're on pace to hit 100% before the limit resets
 
-The app refreshes every 2 minutes and whenever you open the panel.
+The app checks for updates every 2 minutes, when you open the panel, and when you click **Refresh**.
+It requests Claude usage at most once every 5 minutes and waits longer if Claude asks it to.
+The last successful Claude reading stays visible across restarts if a refresh fails.
 
 ## Requirements
 
