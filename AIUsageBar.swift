@@ -33,13 +33,6 @@ struct ServiceUsage {
     var weekly: Window?
     var error: String?
     var updated: Date?
-
-    // The window closer to running out; the menu bar shows its percent and reset countdown.
-    var worstWindow: Window? {
-        [fiveHour, weekly].compactMap { $0 }.max { $0.percent < $1.percent }
-    }
-
-    var worst: Double? { worstWindow?.percent }
 }
 
 enum FetchError: LocalizedError {
@@ -319,21 +312,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func updateTitle() {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let title = NSMutableAttributedString()
-        func part(_ label: String, _ u: ServiceUsage) {
-            let pct = u.worst.map { "\(Int($0.rounded()))%" } ?? "–"
+        func part(_ label: String, _ window: Window?) {
+            let pct = window.map { "\(Int($0.percent.rounded()))%" } ?? "–"
             title.append(NSAttributedString(string: "\(label) \(pct)", attributes: [
-                .font: font, .foregroundColor: severityColor(u.worst),
+                .font: font, .foregroundColor: severityColor(window?.percent),
             ]))
-            let until = compactUntil(u.worstWindow?.resetsAt)
+            let until = compactUntil(window?.resetsAt)
             if !until.isEmpty {
                 title.append(NSAttributedString(string: " \(until)", attributes: [
                     .font: font, .foregroundColor: NSColor.secondaryLabelColor,
                 ]))
             }
         }
-        part("C", model.claude)
+        part("C", model.claude.fiveHour)
         title.append(NSAttributedString(string: " · ", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
-        part("X", model.codex)
+        part("X", model.codex.fiveHour)
         item.button?.attributedTitle = title
     }
 
@@ -357,7 +350,7 @@ if CommandLine.arguments.contains("--print") {
             for (label, w) in [("5h", u.fiveHour), ("weekly", u.weekly)] {
                 print("\(name) \(label): \(w.map { "\(Int($0.percent))% \(untilString($0.resetsAt)) | \(burnSummary($0)?.text ?? "")" } ?? "—")")
             }
-            print("\(name) bar: \(u.worst.map { "\(Int($0.rounded()))%" } ?? "–") \(compactUntil(u.worstWindow?.resetsAt))")
+            print("\(name) bar: \(u.fiveHour.map { "\(Int($0.percent.rounded()))%" } ?? "–") \(compactUntil(u.fiveHour?.resetsAt))")
         case .failure(let e): print("\(name) error: \(e.localizedDescription)")
         }
     }

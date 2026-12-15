@@ -2,7 +2,7 @@
 
 A macOS menu bar app that shows how much of your Claude and Codex (ChatGPT) plan limits you've used.
 
-The menu bar shows one number per service, the higher of its 5-hour and weekly usage, plus how long until that limit resets:
+The menu bar shows the current session (5-hour) usage percentage for each service and how long until it resets.
 
 ```
 C 33% 1h18m · X 100% 1h29m
