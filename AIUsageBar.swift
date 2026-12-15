@@ -150,6 +150,7 @@ final class UsageModel: ObservableObject {
     @Published var codex = ServiceUsage()
     @Published var refreshing = false
     var onChange: (() -> Void)?
+    private var refreshTimer: Timer?
     private var nextClaudeRefresh = Date.distantPast
     private static let claudeCacheKey = "lastClaudeUsage"
 
@@ -161,6 +162,13 @@ final class UsageModel: ObservableObject {
         }
     }
 
+    func startRefreshing() {
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        refresh()
+    }
+
     func refresh() {
         guard !refreshing else { return }
         refreshing = true
@@ -170,16 +178,23 @@ final class UsageModel: ObservableObject {
             async let x = capture { try await fetchCodex() }
             if let result = await c {
                 nextClaudeRefresh = Date().addingTimeInterval(claudeRefreshInterval)
+                var failureMessage: String?
                 if case .failure(let error) = result,
-                   case .rateLimited(let retryAt)? = error as? FetchError,
-                   let retryAt {
-                    nextClaudeRefresh = max(nextClaudeRefresh, retryAt)
+                   case .rateLimited(let retryAt)? = error as? FetchError {
+                    nextClaudeRefresh = max(nextClaudeRefresh, retryAt ?? .distantPast)
+                    if let firstCheck = refreshTimer?.fireDate {
+                        let checksToSkip = max(0, ceil(nextClaudeRefresh.timeIntervalSince(firstCheck) / refreshInterval))
+                        let nextAttempt = firstCheck.addingTimeInterval(checksToSkip * refreshInterval)
+                        let dateStyle: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(nextAttempt) ? .omitted : .abbreviated
+                        let time = nextAttempt.formatted(date: dateStyle, time: .shortened)
+                        failureMessage = "\(error.localizedDescription) Next automatic attempt around \(time)."
+                    }
                 }
                 if case .success(let usage) = result,
                    let data = try? JSONEncoder().encode(usage) {
                     UserDefaults.standard.set(data, forKey: Self.claudeCacheKey)
                 }
-                apply(result, to: \.claude, name: "claude")
+                apply(result, to: \.claude, name: "claude", failureMessage: failureMessage)
             }
             apply(await x, to: \.codex, name: "codex")
             refreshing = false
@@ -188,13 +203,18 @@ final class UsageModel: ObservableObject {
     }
 
     // On failure keep the last good numbers and attach the error, so a blip doesn't blank the bar.
-    private func apply(_ r: Result<ServiceUsage, Error>, to key: ReferenceWritableKeyPath<UsageModel, ServiceUsage>, name: String) {
+    private func apply(
+        _ r: Result<ServiceUsage, Error>,
+        to key: ReferenceWritableKeyPath<UsageModel, ServiceUsage>,
+        name: String,
+        failureMessage: String? = nil
+    ) {
         switch r {
         case .success(var u):
             track("\(name)-5h", &u.fiveHour)
             track("\(name)-weekly", &u.weekly)
             self[keyPath: key] = u
-        case .failure(let e): self[keyPath: key].error = e.localizedDescription
+        case .failure(let e): self[keyPath: key].error = failureMessage ?? e.localizedDescription
         }
     }
 
@@ -339,7 +359,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = UsageModel()
     var item: NSStatusItem!
     let popover = NSPopover()
-    var timer: Timer?
     var clockTimer: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -354,10 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = hosting
         model.onChange = { [weak self] in self?.updateTitle() }
         updateTitle()
-        model.refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.model.refresh() }
-        }
+        model.startRefreshing()
         // Keep the countdowns ticking between data refreshes.
         clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateTitle() }
